@@ -1,0 +1,4 @@
+config.env
+backup.log
+backups/
+recovered_data/
