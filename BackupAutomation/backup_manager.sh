@@ -124,9 +124,48 @@ draw_dashboard() {
 }
 
 # --- 1. Run Backup (Overwrites previous on both laptops) ---
+create_local_backup() (
+    local staged_archive
+    staged_archive=$(mktemp "$LOCAL_BACKUP_DIR/.${ARCHIVE_NAME}.XXXXXX") || return 1
+    trap 'rm -f -- "$staged_archive"' EXIT
+
+    # Keep the last good archive until its replacement is complete and readable.
+    tar -czf "$staged_archive" -C "$(dirname "$SOURCE_DIR")" "$(basename "$SOURCE_DIR")" &&
+        tar -tzf "$staged_archive" >/dev/null &&
+        mv -fT -- "$staged_archive" "$TARGET_FILE"
+)
+
+# Quote a path for the remote shell (including spaces and literal apostrophes).
+remote_quote() {
+    printf "'%s'" "${1//\'/\'\\\'\'}"
+}
+
+send_remote_backup() (
+    local host="$REMOTE_USER@$REMOTE_IP"
+    local remote_stage=""
+    local remote_target="$REMOTE_DIR/$ARCHIVE_NAME"
+    local -a ssh_options=(-o ConnectTimeout=5)
+    [[ "$1" == "yes" ]] || ssh_options+=(-o BatchMode=yes)
+
+    # A unique temporary file in the destination directory keeps the final rename
+    # on the same filesystem. A failed upload never overwrites the good copy.
+    trap 'if [[ -n "$remote_stage" ]]; then
+        ssh "${ssh_options[@]}" "$host" "rm -f -- $(remote_quote "$remote_stage")" >/dev/null 2>&1 || true
+    fi' EXIT
+    remote_stage=$(ssh "${ssh_options[@]}" "$host" \
+        "mkdir -p -- $(remote_quote "$REMOTE_DIR") && mktemp -- $(remote_quote "$REMOTE_DIR/.${ARCHIVE_NAME}.XXXXXX")") || return 1
+    [[ -n "$remote_stage" ]] || return 1
+
+    scp -q "${ssh_options[@]}" "$TARGET_FILE" "$host:$remote_stage" &&
+        ssh "${ssh_options[@]}" "$host" \
+            "tar -tzf $(remote_quote "$remote_stage") >/dev/null && mv -fT -- $(remote_quote "$remote_stage") $(remote_quote "$remote_target")" || return 1
+    remote_stage=""
+)
+
 run_backup() {
     load_config
     local interactive=$1
+    local result=0
 
     if [[ "$interactive" == "yes" ]]; then
         draw_banner
@@ -139,38 +178,48 @@ run_backup() {
         return 1
     fi
 
-    # Overwrite local backup (Machine 1)
-    TARGET_FILE="$LOCAL_BACKUP_DIR/$ARCHIVE_NAME"
-    rm -f "$TARGET_FILE"
+    # Replace the local backup only when a new valid archive is ready.
+    local TARGET_FILE="$LOCAL_BACKUP_DIR/$ARCHIVE_NAME"
 
     if [[ "$interactive" == "yes" ]]; then
-        tar -czf "$TARGET_FILE" -C "$(dirname "$SOURCE_DIR")" "$(basename "$SOURCE_DIR")" &
-        spinner $! "Machine 1: Saving & overwriting local backup"
+        create_local_backup &
+        spinner $! "Machine 1: Creating and verifying local backup" || result=1
     else
-        tar -czf "$TARGET_FILE" -C "$(dirname "$SOURCE_DIR")" "$(basename "$SOURCE_DIR")"
+        create_local_backup || result=1
     fi
-    log_msg "Machine 1 backup overwritten: $TARGET_FILE"
+    if [[ $result -ne 0 ]]; then
+        log_msg "FAILED: Local backup creation or verification failed; previous archive left in place."
+        if [[ "$interactive" == "yes" ]]; then
+            read -p $'\n  Local backup failed. Press [Enter] to go back...'
+        fi
+        return 1
+    fi
+    log_msg "SUCCESS: Machine 1 backup verified and replaced: $TARGET_FILE"
 
-    # Overwrite remote backup (Machine 2)
+    # Upload to a temporary file and verify it before replacing Machine 2's backup.
     if [[ -n "$REMOTE_IP" && -n "$REMOTE_USER" ]]; then
         if [[ "$interactive" == "yes" ]]; then
-            (ssh -o ConnectTimeout=5 "$REMOTE_USER@$REMOTE_IP" "mkdir -p $REMOTE_DIR" 2>/dev/null && \
-             scp -q -o ConnectTimeout=5 "$TARGET_FILE" "$REMOTE_USER@$REMOTE_IP:$REMOTE_DIR/$ARCHIVE_NAME") &
+            send_remote_backup "$interactive" &
             if spinner $! "Machine 2: Sending backup to $REMOTE_IP"; then
                 log_msg "SUCCESS: Backed up to Machine 2 ($REMOTE_IP)"
             else
                 log_msg "FAILED: Could not send to Machine 2 ($REMOTE_IP)"
+                result=1
             fi
         else
-            ssh -o ConnectTimeout=5 "$REMOTE_USER@$REMOTE_IP" "mkdir -p $REMOTE_DIR" 2>/dev/null && \
-            scp -q -o ConnectTimeout=5 "$TARGET_FILE" "$REMOTE_USER@$REMOTE_IP:$REMOTE_DIR/$ARCHIVE_NAME" && \
-            log_msg "AUTO SUCCESS: Backed up to Machine 2 ($REMOTE_IP)" || log_msg "AUTO FAILED: Machine 2 ($REMOTE_IP)"
+            if send_remote_backup "$interactive"; then
+                log_msg "AUTO SUCCESS: Backed up to Machine 2 ($REMOTE_IP)"
+            else
+                log_msg "AUTO FAILED: Machine 2 ($REMOTE_IP)"
+                result=1
+            fi
         fi
     else
         [[ "$interactive" == "yes" ]] && echo -e "  ${YELLOW}⚠ Machine 2 IP not configured yet (Option 2).${RESET}"
     fi
 
     [[ "$interactive" == "yes" ]] && read -p $'\n  Press [Enter] to go back...'
+    return "$result"
 }
 
 # --- 2. Configure Remote Laptop IP & SSH ---
@@ -285,7 +334,7 @@ load_config
 
 if [[ "$1" == "--auto" ]]; then
     run_backup "no"
-    exit 0
+    exit $?
 fi
 
 while true; do
